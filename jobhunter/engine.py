@@ -17,6 +17,7 @@ state = {"running": False, "phase": "idle", "last_run": None, "next_run": None,
          "online": None, "last_reply_check": None, "paused": False}
 _run_lock = threading.Lock()
 cooldown = {}  # source -> unix time until which we leave it alone (after HTTP 429)
+RESUME_MIN_DELAY = 120  # min wait before the first auto run when the schedule is overdue after a reboot
 
 
 def _is_429(e):
@@ -77,6 +78,18 @@ def sent_today():
     r = db.one("SELECT COUNT(*) n FROM applications WHERE method='email' AND status!='failed' AND sent_at>=?",
                (start.isoformat(timespec="seconds"),))
     return r["n"] if r else 0
+
+
+def persisted_last_run():
+    """Last finished run saved in the DB (survives restarts, unlike state['last_run']).
+
+    Returns the MAX(finished_at) ISO string or None when no run has finished yet.
+    """
+    try:
+        row = db.one("SELECT MAX(finished_at) m FROM runs WHERE finished_at IS NOT NULL")
+        return (row or {}).get("m")
+    except Exception:
+        return None
 
 
 def recently_emailed(addr, days=30):
@@ -332,10 +345,59 @@ def wake():
     _wake.set()
 
 
+def _parse_ts(ts):
+    try:
+        dt = datetime.fromisoformat(ts)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _resume_last_cycle():
+    """Compute last_cycle so the first auto run resumes the saved schedule.
+
+    remaining = MAX(finished_at) + interval - now.
+    - remaining > 0: return MAX(finished_at) so the loop waits exactly the remainder.
+    - remaining <= 0 (due passed while offline): return now + RESUME_MIN_DELAY - interval
+      so the first run fires after a short stabilization delay, not a full interval.
+    - no rows / unparsable: return 0.0 (first boot, historic behavior: run soon).
+    - future MAX (bad clock / bad row): ignore safely (return 0.0) instead of
+      waiting hours. Interrupted rows (finished_at stamped at boot by
+      mark_interrupted_runs) are excluded, otherwise MAX would be ~now and every
+      reboot would look like a full interval (the 55 -> 60 min bug).
+    Manual Search now (wake event / /api/run-now) stays immediate.
+    """
+    try:
+        auto = db.get_setting("automation")
+        interval = max(10, int(auto.get("interval_min", 30))) * 60
+    except Exception:
+        interval = 30 * 60
+    try:
+        row = db.one("SELECT MAX(finished_at) m FROM runs WHERE finished_at IS NOT NULL AND COALESCE(error,'') != 'interrupted'")
+        last_iso = (row or {}).get("m")
+    except Exception:
+        return 0.0
+    if not last_iso:
+        return 0.0  # first ever boot: keep historic behavior (run soon)
+    ts = _parse_ts(last_iso)
+    if ts is None:
+        return 0.0
+    now = time.time()
+    if ts > now + 60:
+        # future timestamp saved by mistake (bad clock): ignore safely
+        return 0.0
+    if ts + interval <= now + 5:
+        # overdue (or due right now): don't hammer just after boot, wait a bit
+        return now + RESUME_MIN_DELAY - interval
+    return ts
+
+
 def loop():
     """Background scheduler. Survives sleep/hibernate: it compares wall-clock time each tick."""
-    last_cycle = 0.0
-    last_replies = 0.0
+    last_cycle = _resume_last_cycle()
+    last_replies = time.time()
     time.sleep(5)
     while True:
         try:
@@ -396,6 +458,17 @@ def revalidate_ready():
 
 
 def start():
+    try:
+        db.mark_interrupted_runs()
+    except Exception as e:
+        db.log(f"Interrupted-run cleanup failed: {e}", "warn")
+    try:
+        # Hydrate in-memory last_run from persisted history so /api/status
+        # shows "preparing" (not "first search") right after a restart.
+        if not state.get("last_run"):
+            state["last_run"] = persisted_last_run()
+    except Exception as e:
+        db.log(f"Last-run restore failed: {e}", "warn")
     try:
         revalidate_ready()
     except Exception as e:
